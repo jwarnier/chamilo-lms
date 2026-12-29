@@ -1,7 +1,7 @@
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { expect, Page, Response, Route, test } from "@playwright/test"
+import { expect, Locator, Page, Response, Route, test } from "@playwright/test"
 import { createBdd, DataTable } from "playwright-bdd"
 
 const { Given, When, Then, BeforeAll, AfterAll, Before, After } = createBdd()
@@ -2420,6 +2420,29 @@ async function isSoonVisible(locator: ReturnType<Page["locator"]>, timeoutMs = 2
   }
 }
 
+// Looks for several candidates at the same time and returns the first one, in the order of the list, whose first
+// match is visible. Waiting for each candidate in turn made every click pay the full timeout of the candidates that
+// do not apply: 4 to 8 s for most "I press" and "I follow" steps.
+async function firstVisible(page: Page, candidates: Locator[], timeoutMs: number): Promise<Locator | null> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    for (const candidate of candidates) {
+      if (
+        await candidate
+          .first()
+          .isVisible()
+          .catch(() => false)
+      ) {
+        return candidate
+      }
+    }
+    if (Date.now() >= deadline) {
+      return null
+    }
+    await page.waitForTimeout(100)
+  }
+}
+
 async function failIfLoginPage(page: Page, action: string): Promise<void> {
   // The logged-out homepage IS the login page (heading "Sign in" plus a
   // "Sign up" link). registration.feature's "I follow Sign up" is a real
@@ -2557,19 +2580,12 @@ async function pressButton(page: Page, label: string) {
   if ("Save" === label || "Save settings" === label) {
     await syncTinymce(page)
   }
+  // Listed by priority, see firstVisible(). The substring match at the end of the function is not one of them.
+  const candidates: Locator[] = []
   if (looksLikeIdentifier(label)) {
     // Same hidden-proxy-vs-visible-widget situation as resolveField() above
     // can apply to buttons too, hence :visible here as well.
-    const byId = page.locator(`#${label}:visible`)
-    if (await isSoonVisible(byId)) {
-      await byId.first().click()
-      return
-    }
-    const byName = page.locator(`[name="${label}"]:visible`)
-    if (await isSoonVisible(byName)) {
-      await byName.first().click()
-      return
-    }
+    candidates.push(page.locator(`#${label}:visible`), page.locator(`[name="${label}"]:visible`))
   }
   // Prefer a visible PrimeVue dialog when one is open. Vue create/edit
   // dialogs often reuse the same accessible name as the toolbar button that
@@ -2589,20 +2605,14 @@ async function pressButton(page: Page, label: string) {
   if (await openDialog.count()) {
     const notToxOrDisabled = 'xpath=self::*[not(@aria-disabled="true") and not(contains(@class,"tox-tbtn"))]'
     const dialogExact = openDialog.getByRole("button", { name: label, exact: true }).locator(notToxOrDisabled)
-    if (await isSoonVisible(dialogExact, 1000)) {
-      await dialogExact.first().click()
-      return
-    }
     const dialogTitle = openDialog.locator(`button[title="${label}"]:not(.tox-tbtn):not([aria-disabled="true"])`)
-    if (await isSoonVisible(dialogTitle, 1000)) {
-      await dialogTitle.first().click()
-      return
-    }
     const dialogText = openDialog
       .locator("button", { hasText: new RegExp(`^\\s*${escapeRegExp(label)}\\s*$`) })
       .locator(notToxOrDisabled)
-    if (await isSoonVisible(dialogText, 1000)) {
-      await dialogText.first().click()
+    // Only these at first: a button of the page behind the mask is visible too, but cannot be clicked.
+    const inDialog = await firstVisible(page, [...candidates, dialogExact, dialogTitle, dialogText], 3_000)
+    if (inDialog) {
+      await inDialog.first().click()
       return
     }
   }
@@ -2646,46 +2656,37 @@ async function pressButton(page: Page, label: string) {
   const enabledExact = exact.locator(
     'xpath=self::*[not(@disabled) and not(@aria-disabled="true") and not(contains(@class,"tox-tbtn"))]',
   )
-  if (await isSoonVisible(enabledExact)) {
-    // Prefer a NON-TOGGLE match when several buttons share the accessible name.
-    //
-    // This app's persistent sidebar-collapse control is a PrimeVue
-    // ToggleButton that renders its state as the literal text "Yes"
-    // (`<button aria-pressed="true" class="p-togglebutton ... app-sidebar...">`)
-    // — a pre-existing i18n bug in the app, out of scope to fix here, but it
-    // means EVERY page has a permanently-present button whose accessible name
-    // is "Yes". "I press 'Yes'" is this suite's standard way to accept a
-    // PrimeVue ConfirmDialog, so the two collide, and the sidebar toggle wins
-    // `.first()` because it sits far earlier in DOM order (measured y=97 vs
-    // the dialog's y=397).
-    //
-    // Real CI failure this fixes (specialCase1Sessions.feature's "Teardown
-    // special case 1 sessions"): the delete icon was clicked, the confirm
-    // dialog opened, "I press 'Yes'" collapsed the SIDEBAR instead of
-    // confirming, the dialog stayed open, the session was never deleted, and
-    // the step's own `not.toContainText("Present session")` then failed 15s
-    // later still showing the row. Verified live by dumping every element whose
-    // trimmed text is exactly "Yes" before and after opening the dialog: one
-    // before (the toggle, aria-pressed="true"), two after (the toggle plus the
-    // dialog's `p-confirmdialog` accept button, aria-pressed absent).
-    //
-    // Written as a TIE-BREAKER rather than a blanket `not(@aria-pressed)`
-    // filter: if a scenario ever legitimately presses a real toggle button by
-    // its label, the non-toggle set is empty and the original locator is used
-    // unchanged, so that keeps working. The sibling exact-text-content tier
-    // further below already excludes toggles for this same reason; this closes
-    // the same hole in the role tier, which is the one that actually matched
-    // here.
-    const notToggle = enabledExact.locator("xpath=self::*[not(@aria-pressed)]")
-    const target = (await notToggle.count()) > 0 ? notToggle : enabledExact
-    await target.first().click()
-    return
-  }
+  // Prefer a NON-TOGGLE match when several buttons share the accessible name.
+  //
+  // This app's persistent sidebar-collapse control is a PrimeVue
+  // ToggleButton that renders its state as the literal text "Yes"
+  // (`<button aria-pressed="true" class="p-togglebutton ... app-sidebar...">`)
+  // — a pre-existing i18n bug in the app, out of scope to fix here, but it
+  // means EVERY page has a permanently-present button whose accessible name
+  // is "Yes". "I press 'Yes'" is this suite's standard way to accept a
+  // PrimeVue ConfirmDialog, so the two collide, and the sidebar toggle wins
+  // `.first()` because it sits far earlier in DOM order (measured y=97 vs
+  // the dialog's y=397).
+  //
+  // Real CI failure this fixes (specialCase1Sessions.feature's "Teardown
+  // special case 1 sessions"): the delete icon was clicked, the confirm
+  // dialog opened, "I press 'Yes'" collapsed the SIDEBAR instead of
+  // confirming, the dialog stayed open, the session was never deleted, and
+  // the step's own `not.toContainText("Present session")` then failed 15s
+  // later still showing the row. Verified live by dumping every element whose
+  // trimmed text is exactly "Yes" before and after opening the dialog: one
+  // before (the toggle, aria-pressed="true"), two after (the toggle plus the
+  // dialog's `p-confirmdialog` accept button, aria-pressed absent).
+  //
+  // A toggle is still accepted, but only after the wait: if a scenario ever
+  // legitimately presses a real toggle button by its label, nothing else
+  // matches. Accepting it at once would click the sidebar while the confirm
+  // dialog is still opening. The sibling exact-text-content tier
+  // further below already excludes toggles for this same reason; this closes
+  // the same hole in the role tier, which is the one that actually matched
+  // here.
+  const notToggle = enabledExact.locator("xpath=self::*[not(@aria-pressed)]")
   const exactSubmit = page.locator(`input[type="submit"][value="${label}"]`)
-  if (await isSoonVisible(exactSubmit)) {
-    await exactSubmit.first().click()
-    return
-  }
   // Real bug found porting toolAgenda's Vue calendar-event form: it has
   // both a plain "Add" submit button and an "Add reminder" button — the
   // getByRole exact tier above matches NEITHER (PrimeVue's icon-left Button
@@ -2720,10 +2721,6 @@ async function pressButton(page: Page, label: string) {
     .locator(
       'xpath=self::*[not(@aria-pressed) and not(@disabled) and not(@aria-disabled="true") and not(contains(@class,"tox-tbtn"))]',
     )
-  if (await isSoonVisible(textExact)) {
-    await textExact.first().click()
-    return
-  }
   // jqGrid's own native add/edit/delete confirmation dialogs (navGrid's
   // built-in forms — toolAttendance/toolAnnouncement's delete flow, likely
   // others) render their action buttons as `<a role="button" class="fm-
@@ -2738,15 +2735,7 @@ async function pressButton(page: Page, label: string) {
   const submitExact = page
     .locator('button[type="submit"]:not([disabled]):not([aria-disabled="true"]):not(.tox-tbtn)')
     .filter({ hasText: new RegExp(`^\\s*${escapeRegExp(label)}\\s*$`) })
-  if (await isSoonVisible(submitExact, 1000)) {
-    await submitExact.first().click()
-    return
-  }
   const fmButton = page.locator(`a.fm-button:has-text("${label}")`)
-  if (await isSoonVisible(fmButton)) {
-    await fmButton.first().click()
-    return
-  }
   // Not ported — new, for toolDocument.feature's icon-only toolbar buttons
   // (DocumentsList.vue's "New folder"/"New document"/"Upload" etc. — plain
   // `<button title="...">` with an icon and NO text content or aria-label
@@ -2756,10 +2745,7 @@ async function pressButton(page: Page, label: string) {
   const byTitle = page.locator(
     `button[title="${label}"]:not(.tox-tbtn):not([aria-disabled="true"]), a[title="${label}"]`,
   )
-  if (await isSoonVisible(byTitle)) {
-    await byTitle.first().click()
-    return
-  }
+  candidates.push(notToggle, exactSubmit, textExact, submitExact, fmButton, byTitle)
   // Last-resort, locale-independent fallback for legacy Admin/Settings
   // pages' "Save settings" button (src/CoreBundle/Resources/views/Admin/
   // Settings/actions.html.twig): a plain <button type="submit"> with no
@@ -2772,8 +2758,11 @@ async function pressButton(page: Page, label: string) {
   // wrong/missing button). The icon markup itself (mdi-content-save) is not
   // translated.
   const bySaveIcon = page.locator("button:has(.mdi-content-save)")
-  if ("Save settings" === label && (await isSoonVisible(bySaveIcon))) {
-    await bySaveIcon.first().click()
+  const target =
+    (await firstVisible(page, candidates, 6_000)) ??
+    (await firstVisible(page, "Save settings" === label ? [enabledExact, bySaveIcon] : [enabledExact], 0))
+  if (target) {
+    await target.first().click()
     return
   }
   // Exclude disabled/aria-disabled here too. A real hang in
@@ -3617,21 +3606,21 @@ When("I follow {string}", async ({ page }, link: string) => {
   // without weakening the final tier's semantics for links that genuinely
   // don't exist.
   const byTitle = page.locator(`a[title="${link}"]:visible`)
-  if (await isSoonVisible(byTitle, 6000)) {
-    await byTitle.first().click()
-    return
-  }
   const roleLinkExact = page.getByRole("link", { name: link, exact: true })
-  if (await isSoonVisible(roleLinkExact, 6000)) {
-    await clickFirstOrForce(roleLinkExact, page)
+  const precise = await firstVisible(page, [byTitle, roleLinkExact], 6_000)
+  if (precise) {
+    await (precise === byTitle ? byTitle.first().click() : clickFirstOrForce(roleLinkExact, page))
     return
   }
   // Non-exact last among role matches: "Exercise 1" would otherwise also
   // match "Exercise 1 - Copy" and click() the first of two, which is usually
   // the intended row — keep it only when an exact accessible name is absent.
   const roleLink = page.getByRole("link", { name: link })
-  if (await isSoonVisible(roleLink, 3000)) {
-    await clickFirstOrForce(roleLink, page)
+  const exactText = page.getByText(link, { exact: true }).filter({ visible: true })
+  // The first two are tried again, for a link that takes more than 6 s to appear.
+  const late = await firstVisible(page, [byTitle, roleLinkExact, roleLink, exactText], 9_000)
+  if (late && late !== exactText) {
+    await clickFirstOrForce(late, page)
     return
   }
   // Not in the original Mink cascade — new. toolWork.feature's Vue
@@ -3641,7 +3630,7 @@ When("I follow {string}", async ({ page }, link: string) => {
   // Falls back to a plain exact-text match, which works regardless of the
   // element's actual role/tag. Visible-only: a hidden sidebar label with the
   // same text sorts first in DOM order and is never actionable.
-  await page.getByText(link, { exact: true }).filter({ visible: true }).first().click()
+  await exactText.first().click()
 })
 
 // Not ported — new, for toolUsers.feature. Real CI failure on a fresh,
